@@ -108,6 +108,106 @@ def crop_image(image_path: str, region: tuple[int, int, int, int]):
     cropped.save(image_path, "PNG")
 
 
+def detect_page_region(image_path: str, threshold: int = 200) -> tuple[int, int, int, int]:
+    """キャプチャ画像から白いページ領域を自動検出する。
+
+    Kindleウィンドウのスクリーンショットから、ツールバーや黒い余白を除いた
+    本のページ部分（白い矩形）の座標を返す。
+
+    Args:
+        image_path: キャプチャ画像のパス
+        threshold: 「明るい」と判定する輝度の閾値 (0-255、デフォルト: 200)
+
+    Returns:
+        (x, y, w, h) のタプル（crop_image と同じ形式）
+
+    Raises:
+        RuntimeError: ページ領域を検出できなかった場合
+    """
+    img = Image.open(image_path).convert("L")  # グレースケール変換
+    width, height = img.size
+
+    # ピクセルデータを2次元リストとして取得
+    pixels = list(img.getdata())
+    rows = []
+    for y in range(height):
+        row = pixels[y * width : (y + 1) * width]
+        rows.append(row)
+
+    # 行ごとの平均輝度を計算
+    row_means = []
+    for row in rows:
+        row_means.append(sum(row) / len(row))
+
+    # --- 行スキャン: 上端を検出 ---
+    # ツールバー（明るい）→暗い領域→ページ上端（明るい）の順で探す
+    top = None
+    found_dark = False
+    for y in range(height):
+        if not found_dark and row_means[y] < threshold:
+            found_dark = True
+        elif found_dark and row_means[y] >= threshold:
+            top = y
+            break
+
+    if top is None:
+        raise RuntimeError("ページ上端を検出できませんでした")
+
+    # --- 行スキャン: 下端を検出 ---
+    # 下からスキャンして暗い→明るいの境界を探す
+    bottom = None
+    found_dark = False
+    for y in range(height - 1, top, -1):
+        if not found_dark and row_means[y] < threshold:
+            found_dark = True
+        elif found_dark and row_means[y] >= threshold:
+            bottom = y
+            break
+
+    if bottom is None:
+        raise RuntimeError("ページ下端を検出できませんでした")
+
+    # --- 列スキャン: 検出済み上下範囲内で左端・右端を検出 ---
+    # 列ごとの平均輝度を計算（上下範囲内）
+    col_means = []
+    for x in range(width):
+        col_sum = 0
+        for y in range(top, bottom + 1):
+            col_sum += rows[y][x]
+        col_means.append(col_sum / (bottom - top + 1))
+
+    # 左端: 暗い→明るいの境界
+    left = None
+    for x in range(width):
+        if col_means[x] >= threshold:
+            left = x
+            break
+
+    if left is None:
+        raise RuntimeError("ページ左端を検出できませんでした")
+
+    # 右端: 右から暗い→明るいの境界
+    right = None
+    for x in range(width - 1, left, -1):
+        if col_means[x] >= threshold:
+            right = x
+            break
+
+    if right is None:
+        raise RuntimeError("ページ右端を検出できませんでした")
+
+    w = right - left + 1
+    h = bottom - top + 1
+
+    if w < 50 or h < 50:
+        raise RuntimeError(
+            f"検出された領域が小さすぎます: {w}x{h}px。"
+            "Kindleのページが正しく表示されているか確認してください。"
+        )
+
+    return (left, top, w, h)
+
+
 # ---------------------------------------------------------------------------
 # Image comparison for auto-stop
 # ---------------------------------------------------------------------------
@@ -200,10 +300,22 @@ def run_calibrate():
     logger.info(f"キャプチャサイズ: {w} x {h} ピクセル")
     logger.info(f"テスト画像: {test_path}")
 
+    # ページ領域の自動検出
+    logger.info("ページ領域を自動検出中...")
+    try:
+        region = detect_page_region(test_path)
+        x, y, rw, rh = region
+        logger.info(f"自動検出結果: x={x}, y={y}, w={rw}, h={rh}")
+        logger.info(f"  → --auto-crop オプションで自動トリミングできます")
+        logger.info(f"  → 手動指定: --crop {x},{y},{rw},{rh}")
+    except RuntimeError as e:
+        logger.warning(f"自動検出に失敗しました: {e}")
+        logger.info("手動で --crop x,y,w,h を指定してください。")
+
     # Previewで開いて確認
     subprocess.run(["open", test_path], capture_output=True)
     logger.info("Previewで画像を確認してください。")
-    logger.info("トリミングする場合は --crop x,y,w,h で座標を指定してください。")
+    logger.info("トリミングする場合は --crop x,y,w,h で座標を指定するか、--auto-crop を使用してください。")
 
 
 # ---------------------------------------------------------------------------
@@ -223,6 +335,7 @@ def run_capture(args):
 
     # Crop設定のパース
     crop_region = None
+    auto_crop = args.auto_crop
     if args.crop:
         parts = [int(x.strip()) for x in args.crop.split(",")]
         if len(parts) != 4:
@@ -230,6 +343,8 @@ def run_capture(args):
             sys.exit(1)
         crop_region = tuple(parts)
         logger.info(f"トリミング領域: {crop_region}")
+    elif auto_crop:
+        logger.info("自動トリミング: 最初のページで領域を検出します")
 
     # ウィンドウ検出
     logger.info("Kindleウィンドウを検出中...")
@@ -283,6 +398,17 @@ def run_capture(args):
 
         # スクリーンショット撮影
         capture_window(window_id, str(page_path))
+
+        # 自動トリミング: 最初のページで領域を検出
+        if auto_crop and crop_region is None:
+            try:
+                crop_region = detect_page_region(str(page_path))
+                logger.info(f"自動検出されたページ領域: x={crop_region[0]}, y={crop_region[1]}, "
+                            f"w={crop_region[2]}, h={crop_region[3]}")
+            except RuntimeError as e:
+                logger.error(f"ページ領域の自動検出に失敗しました: {e}")
+                logger.error("--crop で手動指定するか、Kindleの表示を確認してください")
+                sys.exit(1)
 
         # トリミング
         if crop_region:
@@ -361,9 +487,14 @@ def parse_args():
         "--auto-stop", action="store_true",
         help="重複検知で自動停止（ページ数不明時）",
     )
-    parser.add_argument(
+    crop_group = parser.add_mutually_exclusive_group()
+    crop_group.add_argument(
         "--crop", type=str, default=None,
         help="トリミング座標 x,y,w,h（ピクセル単位）",
+    )
+    crop_group.add_argument(
+        "--auto-crop", action="store_true",
+        help="ページ領域を自動検出してトリミング（最初の1ページで検出し全ページに適用）",
     )
     parser.add_argument(
         "--delay", type=float, default=1.5,
